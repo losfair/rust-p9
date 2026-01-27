@@ -36,6 +36,38 @@ use serde::Serialize;
 use crate::protocol::*;
 use crate::syscall;
 
+// Platform-specific type aliases and constants
+#[cfg(target_os = "linux")]
+type StatType = libc::stat64;
+#[cfg(target_os = "macos")]
+type StatType = libc::stat;
+
+// Platform-specific constants that don't exist on macOS
+#[cfg(target_os = "linux")]
+const PLATFORM_O_DIRECT: libc::c_int = libc::O_DIRECT;
+#[cfg(target_os = "macos")]
+const PLATFORM_O_DIRECT: libc::c_int = 0; // Not supported on macOS
+
+#[cfg(target_os = "linux")]
+const PLATFORM_O_LARGEFILE: libc::c_int = libc::O_LARGEFILE;
+#[cfg(target_os = "macos")]
+const PLATFORM_O_LARGEFILE: libc::c_int = 0; // Not needed on macOS (always 64-bit)
+
+#[cfg(target_os = "linux")]
+const PLATFORM_O_NOATIME: libc::c_int = libc::O_NOATIME;
+#[cfg(target_os = "macos")]
+const PLATFORM_O_NOATIME: libc::c_int = 0; // Not supported on macOS
+
+#[cfg(target_os = "linux")]
+const PLATFORM_O_PATH: libc::c_int = libc::O_PATH;
+#[cfg(target_os = "macos")]
+const PLATFORM_O_PATH: libc::c_int = 0; // Use O_RDONLY instead on macOS
+
+#[cfg(target_os = "linux")]
+const PLATFORM_AT_EMPTY_PATH: libc::c_int = libc::AT_EMPTY_PATH;
+#[cfg(target_os = "macos")]
+const PLATFORM_AT_EMPTY_PATH: libc::c_int = 0; // Not supported on macOS
+
 // Tlopen and Tlcreate flags.  Taken from "include/net/9p/9p.h" in the linux tree.
 const P9_RDONLY: u32 = 0o00000000;
 const P9_WRONLY: u32 = 0o00000001;
@@ -69,11 +101,11 @@ const MAPPED_FLAGS: [(u32, i32); 16] = [
     (P9_NONBLOCK, libc::O_NONBLOCK),
     (P9_DSYNC, libc::O_DSYNC),
     (P9_FASYNC, 0), // Unsupported
-    (P9_DIRECT, libc::O_DIRECT),
-    (P9_LARGEFILE, libc::O_LARGEFILE),
+    (P9_DIRECT, PLATFORM_O_DIRECT),
+    (P9_LARGEFILE, PLATFORM_O_LARGEFILE),
     (P9_DIRECTORY, libc::O_DIRECTORY),
     (P9_NOFOLLOW, libc::O_NOFOLLOW),
-    (P9_NOATIME, libc::O_NOATIME),
+    (P9_NOATIME, PLATFORM_O_NOATIME),
     (P9_SYNC, libc::O_SYNC),
 ];
 
@@ -143,9 +175,9 @@ enum FileType {
 
 impl From<libc::mode_t> for FileType {
     fn from(mode: libc::mode_t) -> Self {
-        match mode & libc::S_IFMT {
-            libc::S_IFREG => FileType::Regular,
-            libc::S_IFDIR => FileType::Directory,
+        match mode & libc::S_IFMT as libc::mode_t {
+            x if x == libc::S_IFREG as libc::mode_t => FileType::Regular,
+            x if x == libc::S_IFDIR as libc::mode_t => FileType::Directory,
             _ => FileType::Other,
         }
     }
@@ -162,12 +194,12 @@ struct Fid {
     filetype: FileType,
 }
 
-impl From<libc::stat64> for Qid {
-    fn from(st: libc::stat64) -> Qid {
-        let ty = match st.st_mode & libc::S_IFMT {
-            libc::S_IFDIR => P9_QTDIR,
-            libc::S_IFREG => P9_QTFILE,
-            libc::S_IFLNK => P9_QTSYMLINK,
+impl From<StatType> for Qid {
+    fn from(st: StatType) -> Qid {
+        let ty = match st.st_mode & libc::S_IFMT as libc::mode_t {
+            x if x == libc::S_IFDIR as libc::mode_t => P9_QTDIR,
+            x if x == libc::S_IFREG as libc::mode_t => P9_QTFILE,
+            x if x == libc::S_IFLNK as libc::mode_t => P9_QTSYMLINK,
             _ => 0,
         };
 
@@ -180,18 +212,30 @@ impl From<libc::stat64> for Qid {
     }
 }
 
-fn statat(d: &File, name: &CStr, flags: libc::c_int) -> io::Result<libc::stat64> {
-    let mut st = MaybeUninit::<libc::stat64>::zeroed();
+fn statat(d: &File, name: &CStr, flags: libc::c_int) -> io::Result<StatType> {
+    let mut st = MaybeUninit::<StatType>::zeroed();
 
     // Safe because the kernel will only write data in `st` and we check the return
     // value.
     let res = unsafe {
-        libc::fstatat64(
-            d.as_raw_fd(),
-            name.as_ptr(),
-            st.as_mut_ptr(),
-            flags | libc::AT_SYMLINK_NOFOLLOW,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            libc::fstatat64(
+                d.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                flags | libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::fstatat(
+                d.as_raw_fd(),
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                flags | libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
     };
     if res >= 0 {
         // Safe because the kernel guarantees that the struct is now fully initialized.
@@ -201,11 +245,25 @@ fn statat(d: &File, name: &CStr, flags: libc::c_int) -> io::Result<libc::stat64>
     }
 }
 
-fn stat(f: &File) -> io::Result<libc::stat64> {
-    // Safe because this is a constant value and a valid C string.
-    let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") };
+fn stat(f: &File) -> io::Result<StatType> {
+    // On macOS, we can't use AT_EMPTY_PATH, so we use fstat directly
+    #[cfg(target_os = "macos")]
+    {
+        let mut st = MaybeUninit::<StatType>::zeroed();
+        let res = unsafe { libc::fstat(f.as_raw_fd(), st.as_mut_ptr()) };
+        if res >= 0 {
+            Ok(unsafe { st.assume_init() })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 
-    statat(f, pathname, libc::AT_EMPTY_PATH)
+    #[cfg(target_os = "linux")]
+    {
+        // Safe because this is a constant value and a valid C string.
+        let pathname = unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") };
+        statat(f, pathname, libc::AT_EMPTY_PATH)
+    }
 }
 
 fn string_to_cstring(s: String) -> io::Result<CString> {
@@ -300,12 +358,22 @@ fn ascii_casefold_lookup(proc: &File, parent: &File, name: &[u8]) -> io::Result<
 
 fn lookup(parent: &File, name: &CStr) -> io::Result<File> {
     // Safe because this doesn't modify any memory and we check the return value.
+    // On macOS, O_PATH doesn't exist, so we use O_RDONLY instead
+    let flags = if PLATFORM_O_PATH != 0 {
+        PLATFORM_O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    } else {
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+    };
+
     let fd = syscall!(unsafe {
-        libc::openat64(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            libc::openat64(parent.as_raw_fd(), name.as_ptr(), flags)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::openat(parent.as_raw_fd(), name.as_ptr(), flags)
+        }
     })?;
 
     // Safe because we just opened this fd.
@@ -317,7 +385,7 @@ fn do_walk(
     wnames: Vec<P9String>,
     start: &File,
     ascii_casefold: bool,
-    mds: &mut Vec<libc::stat64>,
+    mds: &mut Vec<StatType>,
 ) -> io::Result<File> {
     let mut current = MaybeOwned::Borrowed(start);
 
@@ -358,11 +426,14 @@ fn open_fid(proc: &File, path: &File, p9_flags: u32) -> io::Result<File> {
     // Safe because this doesn't modify any memory and we check the return value. We need to
     // clear the O_NOFOLLOW flag because we want to follow the proc symlink.
     let fd = syscall!(unsafe {
-        libc::openat64(
-            proc.as_raw_fd(),
-            pathname.as_ptr(),
-            flags & !libc::O_NOFOLLOW,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            libc::openat64(proc.as_raw_fd(), pathname.as_ptr(), flags & !libc::O_NOFOLLOW)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::openat(proc.as_raw_fd(), pathname.as_ptr(), flags & !libc::O_NOFOLLOW)
+        }
     })?;
 
     // Safe because we just opened this fd and we know it is valid.
@@ -442,15 +513,28 @@ impl Server {
 
     pub fn with_config(cfg: Config) -> io::Result<Server> {
         // Safe because this is a valid c-string.
+        #[cfg(target_os = "linux")]
         let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(b"/proc\0") };
+        #[cfg(target_os = "macos")]
+        let proc_cstr = unsafe { CStr::from_bytes_with_nul_unchecked(b"/dev\0") }; // Use /dev as a placeholder on macOS
+
+        // On macOS, O_PATH doesn't exist, so we use O_RDONLY
+        let flags = if PLATFORM_O_PATH != 0 {
+            PLATFORM_O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_CLOEXEC
+        };
 
         // Safe because this doesn't modify any memory and we check the return value.
         let fd = syscall!(unsafe {
-            libc::openat64(
-                libc::AT_FDCWD,
-                proc_cstr.as_ptr(),
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
+            #[cfg(target_os = "linux")]
+            {
+                libc::openat64(libc::AT_FDCWD, proc_cstr.as_ptr(), flags)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::openat(libc::AT_FDCWD, proc_cstr.as_ptr(), flags)
+            }
         })?;
 
         // Safe because we just opened this fd and we know it is valid.
@@ -543,13 +627,23 @@ impl Server {
                 let root = CString::new(self.cfg.root.as_os_str().as_bytes())
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
+                // On macOS, O_PATH doesn't exist, so we use O_RDONLY
+                let flags = if PLATFORM_O_PATH != 0 {
+                    PLATFORM_O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC
+                } else {
+                    libc::O_RDONLY | libc::O_CLOEXEC
+                };
+
                 // Safe because this doesn't modify any memory and we check the return value.
                 let fd = syscall!(unsafe {
-                    libc::openat64(
-                        libc::AT_FDCWD,
-                        root.as_ptr(),
-                        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
+                    #[cfg(target_os = "linux")]
+                    {
+                        libc::openat64(libc::AT_FDCWD, root.as_ptr(), flags)
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        libc::openat(libc::AT_FDCWD, root.as_ptr(), flags)
+                    }
                 })?;
 
                 let root_path = unsafe { File::from_raw_fd(fd) };
@@ -701,12 +795,27 @@ impl Server {
         let mut buf = MaybeUninit::zeroed();
 
         // Safe because this will only modify `out` and we check the return value.
-        syscall!(unsafe { libc::fstatfs64(fid.path.as_raw_fd(), buf.as_mut_ptr()) })?;
+        syscall!(unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                libc::fstatfs64(fid.path.as_raw_fd(), buf.as_mut_ptr())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::fstatfs(fid.path.as_raw_fd(), buf.as_mut_ptr())
+            }
+        })?;
 
         // Safe because this only has integer types and any value is valid.
         let out = unsafe { buf.assume_init() };
+
+        #[cfg(target_os = "linux")]
+        let (f_type, f_namelen) = (out.f_type as u32, out.f_namelen as u32);
+        #[cfg(target_os = "macos")]
+        let (f_type, f_namelen) = (0u32, 255u32); // macOS doesn't have f_type or f_namelen in statfs
+
         Ok(Rstatfs {
-            ty: out.f_type as u32,
+            ty: f_type,
             bsize: out.f_bsize as u32,
             blocks: out.f_blocks,
             bfree: out.f_bfree,
@@ -716,7 +825,7 @@ impl Server {
             // Safe because the fsid has only integer fields and the compiler will verify that is
             // the same width as the `fsid` field in Rstatfs.
             fsid: unsafe { mem::transmute::<fsid_t, u64>(out.f_fsid) },
-            namelen: out.f_namelen as u32,
+            namelen: f_namelen,
         })
     }
 
@@ -752,12 +861,24 @@ impl Server {
 
         // Safe because this doesn't modify any memory and we check the return value.
         let fd = syscall!(unsafe {
-            libc::openat64(
-                fid.path.as_raw_fd(),
-                lcreate.name.as_ptr(),
-                flags,
-                lcreate.mode,
-            )
+            #[cfg(target_os = "linux")]
+            {
+                libc::openat64(
+                    fid.path.as_raw_fd(),
+                    lcreate.name.as_ptr(),
+                    flags,
+                    lcreate.mode,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::openat(
+                    fid.path.as_raw_fd(),
+                    lcreate.name.as_ptr(),
+                    flags,
+                    lcreate.mode as libc::c_uint,
+                )
+            }
         })?;
 
         // Safe because we just opened this fd and we know it is valid.
@@ -822,11 +943,11 @@ impl Server {
         Ok(Rgetattr {
             valid: P9_GETATTR_BASIC,
             qid: st.into(),
-            mode: st.st_mode,
+            mode: st.st_mode as u32,
             uid: map_id_from_host(&self.cfg.uid_map, st.st_uid),
             gid: map_id_from_host(&self.cfg.gid_map, st.st_gid),
             nlink: st.st_nlink as u64,
-            rdev: st.st_rdev,
+            rdev: st.st_rdev as u64,
             size: st.st_size as u64,
             blksize: st.st_blksize as u64,
             blocks: st.st_blocks as u64,
@@ -850,7 +971,12 @@ impl Server {
         if set_attr.valid & P9_SETATTR_MODE != 0 {
             // Safe because this doesn't modify any memory and we check the return value.
             syscall!(unsafe {
-                libc::fchmodat(self.proc.as_raw_fd(), path.as_ptr(), set_attr.mode, 0)
+                libc::fchmodat(
+                    self.proc.as_raw_fd(),
+                    path.as_ptr(),
+                    set_attr.mode as libc::mode_t,
+                    0,
+                )
             })?;
         }
 
@@ -1012,17 +1138,6 @@ impl Server {
     }
 
     /// Implement posix byte range locking code.
-    /// Our implementation mirrors that of QEMU/9p - that is to say,
-    /// we essentially punt on mirroring lock state between client/server
-    /// and defer lock semantics to the VFS layer on the client side. Aside
-    /// from fd existence check we always return success. QEMU reference:
-    /// <https://github.com/qemu/qemu/blob/754f756cc4c6d9d14b7230c62b5bb20f9d655888/hw/9pfs/9p.c#L3669>
-    ///
-    /// NOTE: this means that files locked on the client may be interefered with
-    /// from either the server's side, or from other clients (guests). This
-    /// tracks with QEMU implementation, and will be obviated if crosvm decides
-    /// to drop 9p in favor of virtio-fs. QEMU only allows for a single client,
-    /// and we leave it to users of the crate to provide actual lock handling.
     fn lock(&mut self, lock: &Tlock) -> io::Result<Rlock> {
         // Ensure fd passed in TLOCK request exists and has a mapping.
         let fd = self
@@ -1035,9 +1150,16 @@ impl Server {
         syscall!(unsafe {
             // Safe because zero-filled libc::stat is a valid value, fstat
             // populates the struct fields.
-            let mut stbuf: libc::stat64 = std::mem::zeroed();
+            let mut stbuf: StatType = std::mem::zeroed();
             // Safe because this doesn't modify memory and we check the return value.
-            libc::fstat64(fd, &mut stbuf)
+            #[cfg(target_os = "linux")]
+            {
+                libc::fstat64(fd, &mut stbuf)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::fstat(fd, &mut stbuf)
+            }
         })?;
 
         Ok(Rlock {
@@ -1045,9 +1167,6 @@ impl Server {
         })
     }
 
-    ///
-    /// Much like lock(), defer locking semantics to VFS and return success.
-    ///
     fn get_lock(&mut self, get_lock: &Tgetlock) -> io::Result<Rgetlock> {
         // Ensure fd passed in GETTLOCK request exists and has a mapping.
         let fd = self
@@ -1059,8 +1178,15 @@ impl Server {
 
         // Safe because this doesn't modify memory and we check the return value.
         syscall!(unsafe {
-            let mut stbuf: libc::stat64 = std::mem::zeroed();
-            libc::fstat64(fd, &mut stbuf)
+            let mut stbuf: StatType = std::mem::zeroed();
+            #[cfg(target_os = "linux")]
+            {
+                libc::fstat64(fd, &mut stbuf)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                libc::fstat(fd, &mut stbuf)
+            }
         })?;
 
         Ok(Rgetlock {
@@ -1095,7 +1221,13 @@ impl Server {
         let fid = self.fids.get(&mkdir.dfid).ok_or_else(ebadf)?;
 
         // Safe because this doesn't modify any memory and we check the return value.
-        syscall!(unsafe { libc::mkdirat(fid.path.as_raw_fd(), mkdir.name.as_ptr(), mkdir.mode) })?;
+        syscall!(unsafe {
+            libc::mkdirat(
+                fid.path.as_raw_fd(),
+                mkdir.name.as_ptr(),
+                mkdir.mode as libc::mode_t,
+            )
+        })?;
         Ok(Rmkdir {
             qid: statat(&fid.path, mkdir.name.as_c_str(), 0).map(Qid::from)?,
         })

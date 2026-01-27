@@ -9,8 +9,14 @@ use libc::F_DUPFD_CLOEXEC;
 
 use crate::protocol::P9String;
 
+// Platform-specific type aliases
+#[cfg(target_os = "linux")]
+type InoType = libc::ino64_t;
+#[cfg(target_os = "macos")]
+type InoType = libc::ino_t;
+
 pub struct DirEntry {
-    pub ino: libc::ino64_t,
+    pub ino: InoType,
     pub offset: u64,
     pub type_: u8,
     pub name: P9String,
@@ -32,17 +38,28 @@ impl ReadDir {
     /// the `Iterator` trait because rust doesn't currently support generic associated types.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Result<DirEntry>> {
-        let dirent64 = unsafe { libc::readdir64(self.dir) };
-        if dirent64.is_null() {
+        #[cfg(target_os = "linux")]
+        let dirent = unsafe { libc::readdir64(self.dir) };
+        #[cfg(target_os = "macos")]
+        let dirent = unsafe { libc::readdir(self.dir) };
+
+        if dirent.is_null() {
             return None;
         }
 
-        // SAFETY: `dirent64` is a non-NULL pointer, as checked above.
+        // SAFETY: `dirent` is a non-NULL pointer, as checked above.
         // We trust the C library to return a correctly-aligned, valid pointer.
+        #[cfg(target_os = "linux")]
         let (d_ino, d_off, d_type) =
-            unsafe { ((*dirent64).d_ino, (*dirent64).d_off, (*dirent64).d_type) };
+            unsafe { ((*dirent).d_ino, (*dirent).d_off, (*dirent).d_type) };
 
-        let d_name: &[u8] = unsafe { std::mem::transmute((*dirent64).d_name.as_ref()) };
+        #[cfg(target_os = "macos")]
+        let (d_ino, d_off, d_type) = unsafe {
+            // macOS doesn't have d_off, use d_seekoff instead
+            ((*dirent).d_ino, (*dirent).d_seekoff as i64, (*dirent).d_type)
+        };
+
+        let d_name: &[u8] = unsafe { std::mem::transmute((*dirent).d_name.as_ref()) };
         let name = match P9String::new(strip_padding(d_name)) {
             Ok(name) => name,
             Err(e) => return Some(Err(e)),
